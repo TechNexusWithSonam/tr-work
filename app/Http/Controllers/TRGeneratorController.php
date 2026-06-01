@@ -286,37 +286,45 @@ class TRGeneratorController extends Controller
 
         $i = 1;
         foreach ($subjects as $sub) {
-            $sc      = $sub->subject_code;
-            $tu      = $marks[$sc]['tu'] ?? null;
-            $ti      = $marks[$sc]['ti'] ?? null;
-            $isPR    = ($sub->subject_type === 'PR');
+            $sc       = $sub->subject_code;
+            $tuRaw    = $marks[$sc]['tu'] ?? null;
+            $tiRaw    = $marks[$sc]['ti'] ?? null;
+            $isPR     = ($sub->subject_type === 'PR');
             $maxMarks = $this->subjectMax($sub);
             $minMarks = $sub->min_marks ?: 20;
             $credit   = $sub->credit ?: 2;
 
-            if ($tu === null && $ti === null) {
-                // No marks → absent/no data
+            // -1 is the AB (absent) sentinel stored by CsvUploadController
+            $tuAbsent = ($tuRaw !== null && (int)$tuRaw < 0);
+            $tiAbsent = ($tiRaw !== null && (int)$tiRaw < 0);
+            $anyAbsent = $tuAbsent || $tiAbsent;
+
+            if ($tuRaw === null && $tiRaw === null) {
+                // No marks row in DB at all
                 $subCalc[$sc] = [
+                    'tuRaw' => null, 'tiRaw' => null,
                     'tu' => null, 'ti' => null, 'total' => 0,
                     'grade' => 'F', 'gp' => 0, 'gpv' => 0, 'fail' => true,
-                    'absent' => true, 'isPR' => $isPR, 'credit' => $credit,
+                    'tuAbsent' => false, 'tiAbsent' => false, 'anyAbsent' => true,
+                    'isPR' => $isPR, 'credit' => $credit,
                     'maxMarks' => $maxMarks, 'subNo' => $i,
                 ];
                 $failSubjects[] = $i;
             } else {
-                $tuVal   = (int)($tu ?? 0);
-                $tiVal   = (int)($ti ?? 0);
-                $total   = $tuVal + $tiVal;
-                $pct     = $maxMarks > 0 ? ($total / $maxMarks) * 100 : 0;
+                $tuVal = max(0, (int)($tuRaw ?? 0));
+                $tiVal = max(0, (int)($tiRaw ?? 0));
+                $total = $tuVal + $tiVal;
+                $pct   = $maxMarks > 0 ? ($total / $maxMarks) * 100 : 0;
                 [$grade, $gp] = $this->gradeFor($pct);
-                $gpv     = $gp * $credit;
-                $fail    = ($total < $minMarks);
+                $gpv  = $gp * $credit;
+                $fail = ($total < $minMarks);
                 if ($fail) $failSubjects[] = $i;
 
                 $subCalc[$sc] = [
+                    'tuRaw' => $tuRaw, 'tiRaw' => $tiRaw,
                     'tu' => $tuVal, 'ti' => $tiVal, 'total' => $total,
-                    'grade' => $grade, 'gp' => $gp, 'gpv' => $gpv,
-                    'fail' => $fail, 'absent' => ($tuVal === 0 && $tiVal === 0),
+                    'grade' => $grade, 'gp' => $gp, 'gpv' => $gpv, 'fail' => $fail,
+                    'tuAbsent' => $tuAbsent, 'tiAbsent' => $tiAbsent, 'anyAbsent' => $anyAbsent,
                     'isPR' => $isPR, 'credit' => $credit, 'maxMarks' => $maxMarks,
                     'subNo' => $i,
                 ];
@@ -329,57 +337,56 @@ class TRGeneratorController extends Controller
             $i++;
         }
 
-        $pass   = empty($failSubjects);
-        $sgpa   = ($pass && $totalCredit > 0) ? round($totalGPV / ($subjects->sum('credit') ?: $totalCredit), 2) : null;
-        $incentive = $pass ? ($subjects->sum('credit') ?: '') : '';
+        $pass        = empty($failSubjects);
+        $totalCrAll  = (int) $subjects->sum('credit');
+        $sgpa        = ($pass && $totalCrAll > 0) ? round($totalGPV / $totalCrAll, 2) : null;
 
         // Row 2: blank
         $line2 = '';
 
-        // Row 3: abbreviation row
+        // Row 3: abbreviation row — summary col 1 shows total credits when pass
         $abbLine = '';
         foreach ($subjects as $i => $sub) {
             $abbLine .= $this->col($i, $sub->abbreviation ?: $this->autoAbbr($sub->subject_name));
         }
-        $abbLine .= $this->xcol(0, '') . $this->xcol(1, '') . $this->xcol(2, '') . '|';
+        $abbLine .= $this->xcol(0, '') . $this->xcol(1, $pass ? (string)$totalCrAll : '') . $this->xcol(2, '') . '|';
 
-        // Row 4: TU | TI marks
+        // Row 4: TU | TI marks (use AB when raw value < 0)
         $marksLine = '';
         foreach ($subjects as $i => $sub) {
             $sc   = $sub->subject_code;
             $calc = $subCalc[$sc];
-            if ($calc['absent'] && $calc['tu'] === null) {
-                $val = 'AB | ' . str_pad((string)($calc['ti'] ?? 0), 2, ' ', STR_PAD_LEFT);
+            if ($calc['tu'] === null && $calc['ti'] === null) {
+                $val = 'AB | AB';
             } else {
-                $tuStr = str_pad((string)$calc['tu'], 2, ' ', STR_PAD_LEFT);
-                $tiStr = str_pad((string)$calc['ti'], 2, ' ', STR_PAD_LEFT);
+                $tuStr = $calc['tuAbsent'] ? 'AB' : str_pad((string)($calc['tu'] ?? 0), 2, ' ', STR_PAD_LEFT);
+                $tiStr = $calc['tiAbsent'] ? 'AB' : str_pad((string)($calc['ti'] ?? 0), 2, ' ', STR_PAD_LEFT);
                 $val   = "$tuStr | $tiStr";
             }
             $marksLine .= $this->col($i, $val);
         }
-        $marksLine .= $this->xcol(0, '') . $this->xcol(1, (string)$incentive) . $this->xcol(2, '') . '|';
+        $marksLine .= $this->xcol(0, '') . $this->xcol(1, $pass ? (string)$totalGPV : '') . $this->xcol(2, '') . '|';
 
-        // Row 5: totals
+        // Row 5: totals per subject (# suffix = fail)
         $totLine = '';
         foreach ($subjects as $i => $sub) {
             $sc   = $sub->subject_code;
             $calc = $subCalc[$sc];
-            if ($calc['fail'] && !$calc['absent']) {
+            if ($calc['tu'] === null && $calc['ti'] === null) {
+                $val = '0#';
+            } elseif ($calc['fail']) {
                 $val = $calc['total'] . '#';
-            } elseif ($calc['absent'] && $calc['tu'] === null) {
-                $val = ($calc['ti'] ?? '0') . '#';
             } else {
                 $val = (string)$calc['total'];
             }
             $totLine .= $this->col($i, $val);
         }
         $grandTotal = array_sum(array_column($subCalc, 'total'));
-        $sumGPV     = array_sum(array_column($subCalc, 'gpv'));
         $totLine .= $this->xcol(0, $pass ? (string)$grandTotal : '')
-                  . $this->xcol(1, $pass ? (string)$sumGPV : '')
+                  . $this->xcol(1, $pass && $sgpa !== null ? number_format($sgpa, 2) : '')
                   . $this->xcol(2, $pass ? 'PASS' : 'FAIL') . '|';
 
-        // Row 6: grades
+        // Row 6: grades — summary cols all blank (SGPA is in totLine)
         $gradeLine = '';
         foreach ($subjects as $i => $sub) {
             $sc   = $sub->subject_code;
@@ -387,7 +394,7 @@ class TRGeneratorController extends Controller
             $val  = "{$calc['grade']}|{$calc['gp']}|{$calc['gpv']}";
             $gradeLine .= $this->col($i, $val);
         }
-        $gradeLine .= $this->xcol(0, '') . $this->xcol(1, $sgpa !== null ? number_format($sgpa, 2) : '') . $this->xcol(2, '') . '|';
+        $gradeLine .= $this->xcol(0, '') . $this->xcol(1, '') . $this->xcol(2, '') . '|';
 
         // Row 7: empty with pipes
         $emptyLine = '';

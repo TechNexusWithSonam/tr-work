@@ -31,12 +31,15 @@ class ResultController extends Controller
             $hasMarks = $marks->isNotEmpty();
 
             // Keyed: roll_no => [subject_code => [ti, tu, mod, total]]
+            // -1 is the sentinel for AB (absent); use max(0,...) for total calculation
             $marksData = [];
             foreach ($marks as $m) {
-                $total = $m->ti_marks + $m->tu_marks + ($m->moderation_marks ?? 0);
+                $tiVal = max(0, (int) $m->ti_marks);
+                $tuVal = max(0, (int) $m->tu_marks);
+                $total = $tiVal + $tuVal + ((int) ($m->moderation_marks ?? 0));
                 $marksData[$m->roll_no][$m->subject_code] = [
-                    'ti'    => $m->ti_marks,
-                    'tu'    => $m->tu_marks,
+                    'ti'    => (int) $m->ti_marks,   // raw (may be -1 for AB)
+                    'tu'    => (int) $m->tu_marks,   // raw (may be -1 for AB)
                     'mod'   => $m->moderation_marks,
                     'total' => $total,
                 ];

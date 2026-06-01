@@ -199,9 +199,13 @@
             <!-- Student row 2: TU | TI marks + sum of GPV -->
             <tr class="tr-s2">
                 @foreach($subjects as $sub)
-                    @php $s = $student['subjects'][$sub->subject_code] ?? null; @endphp
-                    <td class="td-tu">{{ $s && $s['tu'] !== null ? $s['tu'] : '-' }}</td>
-                    <td class="td-ti">{{ $s && $s['ti'] !== null ? $s['ti'] : '-' }}</td>
+                    @php
+                        $s = $student['subjects'][$sub->subject_code] ?? null;
+                        $tuDisp = $s && $s['tu'] !== null ? ($s['tu'] < 0 ? 'AB' : $s['tu']) : '-';
+                        $tiDisp = $s && $s['ti'] !== null ? ($s['ti'] < 0 ? 'AB' : $s['ti']) : '-';
+                    @endphp
+                    <td class="td-tu {{ ($s && $s['tu'] < 0) ? 'td-fail' : '' }}">{{ $tuDisp }}</td>
+                    <td class="td-ti {{ ($s && $s['ti'] < 0) ? 'td-fail' : '' }}">{{ $tiDisp }}</td>
                 @endforeach
                 <td class="td-sum"></td>
                 <td class="td-sum cr-val">{{ $sumGPV > 0 ? $sumGPV : '' }}</td>
