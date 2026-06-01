@@ -94,6 +94,8 @@
         <span class="brand">TR Result System</span>
         <a href="{{ route('upload.index') }}" class="{{ request()->routeIs('upload.*') ? 'active' : '' }}">Upload CSV</a>
         <a href="{{ route('results.index') }}" class="{{ request()->routeIs('results.*') ? 'active' : '' }}">Results</a>
+        <a href="{{ route('subjects.config') }}" class="{{ request()->routeIs('subjects.*') ? 'active' : '' }}">Subject Config</a>
+        <a href="{{ route('trgen.index') }}" class="{{ request()->routeIs('trgen.*') ? 'active' : '' }}">Generate TR</a>
     </nav>
     <div class="container">
         @if(session('success'))

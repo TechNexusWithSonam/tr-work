@@ -9,5 +9,9 @@ class Subject extends Model
 {
     use HasFactory;
 
-    protected $fillable = ['subject_code', 'subject_name', 'course_code'];
+    protected $fillable = [
+        'subject_code', 'subject_name', 'course_code',
+        'sub_no', 'abbreviation', 'credit', 'subject_type',
+        'max_tu', 'max_ti', 'max_pu', 'max_pi', 'min_marks',
+    ];
 }
