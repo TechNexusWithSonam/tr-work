@@ -114,6 +114,7 @@ class CsvUploadController extends Controller
 
                 $data      = array_combine($headers, $row);
                 $rowCourse = (int) trim($data['CourseCode']);
+                Course::firstOrCreate(['course_code' => $rowCourse]);
                 if ($rowCourse !== $courseCode) { $skipped++; continue; }
 
                 $centreCode  = (int) trim($data['centrecode']);
@@ -129,7 +130,6 @@ class CsvUploadController extends Controller
                 $dataType    = trim($data['DataType']);
 
                 College::firstOrCreate(['centre_code' => $centreCode, 'college_code' => $collegeCode]);
-                Course::firstOrCreate(['course_code' => $rowCourse]);
                 Subject::firstOrCreate(['subject_code' => $subjectCode], [
                     'course_code'  => $rowCourse,
                     'subject_type' => 'TH',
@@ -188,6 +188,7 @@ class CsvUploadController extends Controller
 
                 $data      = array_combine($headers, $row);
                 $rowCourse = (int) trim($data['CourseCode']);
+                Course::firstOrCreate(['course_code' => $rowCourse]);
                 if ($rowCourse !== $courseCode) { $skipped++; continue; }
 
                 $centreCode  = (int) trim($data['centrecode']);
@@ -201,7 +202,6 @@ class CsvUploadController extends Controller
                 $examType    = ($examTypeRaw === 'NULL' || $examTypeRaw === '') ? 'R' : trim($data['examtype']);
 
                 College::firstOrCreate(['centre_code' => $centreCode, 'college_code' => $collegeCode]);
-                Course::firstOrCreate(['course_code' => $rowCourse]);
                 Subject::firstOrCreate(['subject_code' => $subjectCode], [
                     'course_code'  => $rowCourse,
                     'subject_type' => 'PR',
@@ -263,6 +263,7 @@ class CsvUploadController extends Controller
 
                 $data      = array_combine($headers, $row);
                 $rowCourse = (int) trim($data['CourseCode']);
+                Course::firstOrCreate(['course_code' => $rowCourse]);
                 if ($rowCourse !== $courseCode) { $skipped++; continue; }
 
                 $rollNo        = (int) trim($data['NewRollNo']);
@@ -280,8 +281,6 @@ class CsvUploadController extends Controller
                 $malpractice   = strtoupper(trim($data['MALLPRACTICE'])) === 'NULL' ? null : trim($data['MALLPRACTICE']);
                 $malpractice   = ($malpractice === '') ? null : $malpractice;
                 $syCode        = is_numeric(trim($data['SYCode'])) ? (int) trim($data['SYCode']) : null;
-
-                Course::firstOrCreate(['course_code' => $rowCourse]);
 
                 // Update subject_name/type from enrollment even if subject was created by marks import first
                 Subject::updateOrCreate(
