@@ -63,6 +63,20 @@
             @if($hasEnrollments) &nbsp;<span style="background:#cce5ff;color:#004085;padding:2px 8px;border-radius:3px;font-size:12px;">Enrollment loaded</span> @endif
         </p>
 
+        @php
+            $unconfiguredSubs = $subjects->filter(fn($s) =>
+                !$s->max_tu && !$s->max_ti && !$s->max_pu && !$s->max_pi
+            );
+        @endphp
+        @if($unconfiguredSubs->isNotEmpty())
+            <div style="background:#fff3cd;border:1px solid #ffc107;border-radius:4px;padding:8px 14px;margin-bottom:10px;font-size:12px;color:#856404;">
+                ⚠ Max marks not configured for {{ $unconfiguredSubs->count() }} subject(s):
+                <strong>{{ $unconfiguredSubs->pluck('subject_code')->implode(', ') }}</strong>
+                — grades will show as <code>-|0|0</code>.
+                <a href="{{ route('subjects.config') }}?course_code={{ $courseCode }}" style="color:#856404;font-weight:bold;">Configure now →</a>
+            </div>
+        @endif
+
         <div style="overflow-x:auto;">
         <table class="tr-tbl">
             <thead>
@@ -85,8 +99,8 @@
                         <th rowspan="5" class="th-sm">TYPE</th>
                     @endif
                     @foreach($subjects as $sub)
-                        <th colspan="2" class="th-sub-cr">
-                            {{ $sub->sub_no ?? '?' }}(CR:{{ $sub->credit ?? 0 }})
+                        <th colspan="2" class="th-sub-cr" title="{{ $sub->subject_name ?? '' }}">
+                            {{ $sub->sub_no ?? $loop->iteration }}(CR:{{ $sub->credit ?? 2 }})
                         </th>
                     @endforeach
                     <th class="th-sm">TOTAL<br>MARKS</th>
@@ -96,7 +110,9 @@
                 <!-- Header row 2: SUB labels + max totals -->
                 <tr>
                     @foreach($subjects as $sub)
-                        <th colspan="2" class="th-sub-lbl">{{ $sub->abbreviation ?? 'SUB' }}</th>
+                        <th colspan="2" class="th-sub-lbl" title="{{ $sub->subject_name ?? $sub->subject_code }}">
+                            {{ $sub->abbreviation ?? ($sub->subject_name ? \Illuminate\Support\Str::limit($sub->subject_name, 10, '') : $sub->subject_code) }}
+                        </th>
                     @endforeach
                     <th class="th-sub-lbl">{{ $totalMaxMarks ?: '-' }}</th>
                     <th class="th-sub-lbl">GP</th>
@@ -189,14 +205,16 @@
                 @endif
 
                 @foreach($subjects as $sub)
-                    <td colspan="2" class="td-abbr">{{ $sub->abbreviation ?? $sub->subject_code }}</td>
+                    <td colspan="2" class="td-abbr" title="{{ $sub->subject_name ?? $sub->subject_code }}">
+                        {{ $sub->abbreviation ?? ($sub->subject_name ? \Illuminate\Support\Str::limit($sub->subject_name, 10, '') : $sub->subject_code) }}
+                    </td>
                 @endforeach
                 <td class="td-sum"></td>
-                <td class="td-sum cr-val">{{ $totalCredits > 0 ? $totalCredits : '' }}</td>
+                <td class="td-sum"></td>
                 <td class="td-sum"></td>
             </tr>
 
-            <!-- Student row 2: TU | TI marks + sum of GPV -->
+            <!-- Student row 2: TU | TI marks + earned credits in col B -->
             <tr class="tr-s2">
                 @foreach($subjects as $sub)
                     @php
@@ -208,11 +226,11 @@
                     <td class="td-ti {{ ($s && $s['ti'] < 0) ? 'td-fail' : '' }}">{{ $tiDisp }}</td>
                 @endforeach
                 <td class="td-sum"></td>
-                <td class="td-sum cr-val">{{ $sumGPV > 0 ? $sumGPV : '' }}</td>
+                <td class="td-sum cr-val">{{ $earnedCr > 0 ? $earnedCr : '' }}</td>
                 <td class="td-sum"></td>
             </tr>
 
-            <!-- Student row 3: per-subject totals + grand total, SGPA, result -->
+            <!-- Student row 3: per-subject totals + grand total, sumGPV, result -->
             <tr class="tr-s3">
                 @foreach($subjects as $sub)
                     @php
@@ -225,13 +243,13 @@
                     </td>
                 @endforeach
                 <td class="td-grand"><strong>{{ $student['grand_total'] ?: '-' }}</strong></td>
-                <td class="td-sgpa"><strong>{{ $sgpa > 0 ? $sgpa : '-' }}</strong></td>
+                <td class="td-gpv"><strong>{{ $sumGPV > 0 ? $sumGPV : '' }}</strong></td>
                 <td class="td-result {{ $resultLabel === 'PASS' ? 'td-pass' : ($resultLabel === 'FAIL' ? 'td-fail-r' : '') }}">
                     <strong>{{ $resultLabel }}</strong>
                 </td>
             </tr>
 
-            <!-- Student row 4: GR|GP|GPV per subject -->
+            <!-- Student row 4: GR|GP|GPV per subject + SGPA in col B -->
             <tr class="tr-s4">
                 @foreach($subjects as $sub)
                     @php $gd = $gInfo[$sub->subject_code] ?? null; @endphp
@@ -240,7 +258,7 @@
                     </td>
                 @endforeach
                 <td class="td-sum"></td>
-                <td class="td-sum"></td>
+                <td class="td-sgpa"><strong>{{ $sgpa > 0 ? $sgpa : '' }}</strong></td>
                 <td class="td-sum"></td>
             </tr>
             @endforeach
@@ -311,6 +329,7 @@
 .td-sum   { background: #f0f0f0; }
 .cr-val   { font-weight: 600; color: #1a3c5e; }
 .td-grand { background: #e0eee0; font-size: 13px; }
+.td-gpv   { background: #e8f4e8; font-size: 12px; color: #1a3c5e; }
 .td-sgpa  { background: #e0e8f8; font-size: 12px; color: #1a3c5e; }
 .td-result { font-size: 12px; min-width: 52px; }
 

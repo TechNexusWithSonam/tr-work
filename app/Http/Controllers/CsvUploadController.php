@@ -267,7 +267,8 @@ class CsvUploadController extends Controller
 
                 $rollNo        = (int) trim($data['NewRollNo']);
                 $subjectCode   = (int) trim($data['SubjectCode']);
-                $centreCode    = is_numeric(trim($data['CentreCode'])) ? (int) trim($data['CentreCode']) : null;
+                $centreCodeRaw = ltrim(trim($data['CentreCode']), "'");
+                $centreCode    = is_numeric($centreCodeRaw) ? (int) $centreCodeRaw : null;
                 $instituteCode = ltrim(trim($data['StudyInstituteCode']), "'");
                 $townCode      = ltrim(trim($data['TOWNCODE']), "'");
                 $studentName   = trim($data['StudentLName']);
@@ -282,8 +283,8 @@ class CsvUploadController extends Controller
 
                 Course::firstOrCreate(['course_code' => $rowCourse]);
 
-                // Preserve subject_type (TH/PR) from enrollment data
-                Subject::firstOrCreate(
+                // Update subject_name/type from enrollment even if subject was created by marks import first
+                Subject::updateOrCreate(
                     ['subject_code' => $subjectCode],
                     [
                         'subject_name' => trim($data['SubjectName']),
