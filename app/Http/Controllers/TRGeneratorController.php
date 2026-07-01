@@ -7,27 +7,36 @@ use App\Models\Course;
 use App\Models\Mark;
 use App\Models\StudentEnrollment;
 use App\Models\Subject;
+use App\ResultPolicies\DefaultResultPolicy;
+use App\ResultPolicies\ResultPolicy;
+use App\ResultPolicies\XmfResultPolicy;
+use App\ResultPolicies\XmtXmsResultPolicy;
+use App\Services\ElectiveResolver;
+use App\Services\ResultValidator;
+use App\Services\SubjectResultCalculator;
 use Illuminate\Http\Request;
 
 class TRGeneratorController extends Controller
 {
-    // ── Grade table ──────────────────────────────────────────────────────────
-    private static array $GRADES = [
-        [90, 100, 'O',  10],
-        [80,  89, 'A+',  9],
-        [70,  79, 'A',   8],
-        [60,  69, 'B+',  7],
-        [55,  59, 'B',   6],
-        [50,  54, 'C',   5],
-        [40,  49, 'P',   4],
-        [ 0,  39, 'F',   0],
-    ];
-
     // ── Column geometry ──────────────────────────────────────────────────────
-    private const SEP  = 157;    // dashes after leading space
-    private const C1   = 15;     // first subject column width
-    private const CN   = 13;     // other subject column width
-    private const CX   = 10;     // trailing extra column width
+    private const SEP  = 157;   // dashes after leading space
+    private const C1   = 15;    // first subject column width
+    private const CN   = 13;    // other subject column width
+    private const CX   = 10;    // trailing extra column width
+
+    private SubjectResultCalculator $calc;
+    private ResultValidator         $validator;
+    private ElectiveResolver        $electiveResolver;
+
+    public function __construct(
+        SubjectResultCalculator $calc,
+        ResultValidator $validator,
+        ElectiveResolver $electiveResolver
+    ) {
+        $this->calc             = $calc;
+        $this->validator        = $validator;
+        $this->electiveResolver = $electiveResolver;
+    }
 
     public function index()
     {
@@ -53,19 +62,38 @@ class TRGeneratorController extends Controller
         $semester    = strtoupper(trim($request->input('semester')));
         $season      = strtoupper(trim($request->input('season')));
 
-        // Subjects ordered by sub_no then subject_code
+        $course    = Course::where('course_code', $courseCode)->first();
+        $policyKey = $request->input('result_policy', $course?->result_policy ?? 'default');
+        $abPolicy  = $course?->ab_policy ?? 'fail';
+
+        $policy = match($policyKey) {
+            'xmf'    => new XmfResultPolicy(),
+            'xmtxms' => new XmtXmsResultPolicy(),
+            default  => new DefaultResultPolicy(),
+        };
+
+        // Only load subjects that have been placed in the syllabus (sub_no set).
+        // CSV-imported subjects that have no sub_no are ignored — they are not
+        // part of the configured syllabus for this course.
         $subjects = Subject::where('course_code', $courseCode)
-            ->orderByRaw('COALESCE(sub_no, 999), subject_code')
+            ->whereNotNull('sub_no')
+            ->orderBy('sub_no')
+            ->orderBy('subject_code')
             ->get();
 
         if ($subjects->isEmpty()) {
-            return back()->withErrors(['course_code' => 'No subjects found. Upload enrollment CSV first.']);
+            return back()->withErrors(['course_code' => 'No subjects found. Configure subjects via Subject Config first.']);
         }
+
+        // Collapse elective groups to one representative per group.
+        // Used for header/footer column count and summary totals so they match
+        // the per-student column count (each student shows exactly one elective).
+        $headerSubjects = $this->collapseElectiveGroups($subjects);
 
         // Marks keyed by roll_no → subject_code → [tu, ti]
         $marksRaw = Mark::where('course_code', $courseCode)->get();
         $marksMap = [];
-        $stuInfo  = []; // roll_no → {name, college_code, centre_code, exam_type}
+        $stuInfo  = [];
         foreach ($marksRaw as $m) {
             $rn = $m->roll_no;
             $marksMap[$rn][$m->subject_code] = ['tu' => $m->tu_marks, 'ti' => $m->ti_marks];
@@ -79,8 +107,9 @@ class TRGeneratorController extends Controller
             }
         }
 
-        // Enrollment keyed by roll_no (first record wins for profile)
-        $enrollMap = [];
+        // Enrollment keyed by roll_no
+        $enrollMap    = [];
+        $enrolledCodes = [];   // roll_no => [subject_code, ...]
         foreach (StudentEnrollment::where('course_code', $courseCode)->get() as $e) {
             $rn = $e->roll_no;
             if (!isset($enrollMap[$rn])) {
@@ -93,6 +122,7 @@ class TRGeneratorController extends Controller
                     'category'      => $e->category,
                 ];
             }
+            $enrolledCodes[$rn][] = (int)$e->subject_code;
             if (!isset($stuInfo[$rn])) {
                 $stuInfo[$rn] = [
                     'name'         => $e->student_name,
@@ -103,7 +133,7 @@ class TRGeneratorController extends Controller
             }
         }
 
-        // Group by college (sorted by college code, then roll_no)
+        // Group by college
         $byCollege = [];
         foreach (array_keys($stuInfo) as $rn) {
             $cc = $stuInfo[$rn]['college_code'] ?? 'UNKNOWN';
@@ -112,22 +142,20 @@ class TRGeneratorController extends Controller
         ksort($byCollege);
         foreach ($byCollege as &$rns) sort($rns);
 
-        // Subject totals for scheme page
-        $totalCredits  = $subjects->sum('credit');
-        $maxTotalMarks = $subjects->sum(fn($s) => $this->subjectMax($s));
-        $minTotalMarks = $subjects->sum(fn($s) => $s->min_marks ?: 20);
-        $numSubjects   = $subjects->count();
+        // Totals are based on the collapsed list (one elective slot, not all variants)
+        $totalCredits  = $headerSubjects->sum('credit');
+        $maxTotalMarks = $headerSubjects->sum(fn($s) => $this->calc->subjectMax($s));
+        $minTotalMarks = $headerSubjects->sum(fn($s) => $s->min_marks ?: 20);
+        $numSubjects   = $headerSubjects->count();
 
         // ── Build output ──────────────────────────────────────────────────────
         $out = '';
-
-        // Scheme of marking (first page)
         $out .= $this->buildSchemePage(
             $subjects, $uniName, $degreeTitle, $semester, $season,
             $numSubjects, $totalCredits, $maxTotalMarks, $minTotalMarks
         );
 
-        $pageNo  = 1;
+        $pageNo      = 1;
         $studPerPage = 4;
 
         foreach ($byCollege as $colCode => $rollNos) {
@@ -138,7 +166,7 @@ class TRGeneratorController extends Controller
 
             foreach ($chunks as $chunk) {
                 $out .= $this->buildPageHeader(
-                    $subjects, $uniName, $degreeTitle, $semester, $season,
+                    $headerSubjects, $uniName, $degreeTitle, $semester, $season,
                     $resultDate, $pageNo, $colCode, $collegeName,
                     $totalCredits, $maxTotalMarks, $minTotalMarks
                 );
@@ -148,12 +176,16 @@ class TRGeneratorController extends Controller
                         $rn, $lineNo, $subjects,
                         $marksMap[$rn] ?? [],
                         $enrollMap[$rn] ?? null,
-                        $stuInfo[$rn] ?? null
+                        $stuInfo[$rn]   ?? null,
+                        $policy,
+                        $abPolicy,
+                        array_map('intval', $enrolledCodes[$rn] ?? []),
+                        array_map('intval', array_keys($marksMap[$rn] ?? []))
                     );
                     $lineNo++;
                 }
 
-                $out .= $this->buildPageFooter($subjects);
+                $out .= $this->buildPageFooter($headerSubjects);
                 $pageNo++;
             }
         }
@@ -181,26 +213,27 @@ class TRGeneratorController extends Controller
              . ' TU   TI   PU   PI   TH   PR   TOT  MIN' . "\n";
         $t  .= "$sep\n\n";
 
-        $no = 1;
-        foreach ($subjects as $sub) {
-            $abbr    = str_pad($sub->abbreviation ?: $this->autoAbbr($sub->subject_name), 7);
-            $name    = str_pad($sub->subject_name ?: '', 60);
-            $cr      = str_pad($sub->credit ?: 2, 6);
-            $max     = $this->subjectMax($sub);
-            $minM    = $sub->min_marks ?: 20;
-            $fTU = $sub->max_tu ? str_pad($sub->max_tu, 3, '0', STR_PAD_LEFT) : ' - ';
-            $fTI = $sub->max_ti ? str_pad($sub->max_ti, 3, '0', STR_PAD_LEFT) : ' - ';
-            $fPU = $sub->max_pu ? str_pad($sub->max_pu, 3, '0', STR_PAD_LEFT) : ' - ';
-            $fPI = $sub->max_pi ? str_pad($sub->max_pi, 3, '0', STR_PAD_LEFT) : ' - ';
-            $thM = $sub->max_tu ? str_pad(intval(($sub->max_tu + $sub->max_ti) / 2), 3) : ' - ';
-            $prM = $sub->max_pu ? str_pad(intval(($sub->max_pu + $sub->max_pi) / 2), 3) : ' - ';
+        foreach ($subjects as $i => $sub) {
+            // Use the configured sub_no so elective alternatives (all sub_no=6)
+            // all display as "06" in the scheme, matching the university syllabus.
+            $no   = str_pad($sub->sub_no ?? ($i + 1), 2, '0', STR_PAD_LEFT);
+            $abbr = str_pad($sub->abbreviation ?: $this->autoAbbr($sub->subject_name), 7);
+            $name = str_pad($sub->subject_name ?: '', 60);
+            $cr   = str_pad($sub->credit ?: 2, 6);
+            $max  = $this->calc->subjectMax($sub);
+            $minM = $sub->min_marks ?: 20;
+            $fTU  = $sub->max_tu ? str_pad($sub->max_tu, 3, '0', STR_PAD_LEFT) : ' - ';
+            $fTI  = $sub->max_ti ? str_pad($sub->max_ti, 3, '0', STR_PAD_LEFT) : ' - ';
+            $fPU  = $sub->max_pu ? str_pad($sub->max_pu, 3, '0', STR_PAD_LEFT) : ' - ';
+            $fPI  = $sub->max_pi ? str_pad($sub->max_pi, 3, '0', STR_PAD_LEFT) : ' - ';
+            $thM  = $sub->max_tu ? str_pad(intval(($sub->max_tu + $sub->max_ti) / 2), 3) : ' - ';
+            $prM  = $sub->max_pu ? str_pad(intval(($sub->max_pu + $sub->max_pi) / 2), 3) : ' - ';
             $fTot = str_pad($max, 3, '0', STR_PAD_LEFT);
             $fMin = str_pad($minM, 3, '0', STR_PAD_LEFT);
 
-            $t .= '    ' . str_pad($no, 2, '0', STR_PAD_LEFT) . '    ' . $abbr . '  '
+            $t .= '    ' . $no . '    ' . $abbr . '  '
                 . $name . '  ' . $cr . '  '
                 . "$fTU  $fTI  $fPU  $fPI  $thM  $prM  $fTot  $fMin\n\n";
-            $no++;
         }
 
         $t .= "$sep\n\n\n";
@@ -225,32 +258,42 @@ class TRGeneratorController extends Controller
              . str_pad('', 20) . "MOTHER'S NAME        CEN  CAT  GENDER MED  INCENTIVE E/S  ABCID (W/H-TYPE)\n";
         $t  .= "$sep\n";
 
-        // Column header rows
         $n = 1;
-        $r1 = $r2 = $r3 = $r4 = $r5 = '';
+        $r1 = $r2 = $r3 = $r4 = $r5 = $r6 = '';
+
         foreach ($subjects as $i => $sub) {
             $cr   = $sub->credit ?: 2;
-            $max  = $this->subjectMax($sub);
+            $max  = $this->calc->subjectMax($sub);
             $min  = $sub->min_marks ?: 20;
             $isPR = ($sub->subject_type === 'PR');
             $maxU = $isPR ? ($sub->max_pu ?: 40) : ($sub->max_tu ?: 40);
             $maxI = $isPR ? ($sub->max_pi ?: 10) : ($sub->max_ti ?: 10);
+            $extLabel = $isPR ? 'PU' : 'TU';
+            $intLabel = $isPR ? 'PI' : 'TI';
 
+            // Row 1: sub number + credit
             $r1 .= $this->col($i, "{$n}(CR:{$cr})");
+            // Row 2: subject abbreviation
             $r2 .= $this->col($i, 'SUB');
+            // Row 3: max marks per component (EXT|INT)
             $r3 .= $this->col($i, "{$maxU}|{$maxI}");
+            // Row 4: minimum total
             $r4 .= $this->col($i, (string)$min);
-            $r5 .= $this->col($i, 'GR|GP|GPV');
+            // Row 5: display order label — EXT | INT | TOTAL | GR|GP|GPV
+            $r5 .= $this->col($i, "{$extLabel}|{$intLabel}|TOT");
+            // Row 6: grade display label
+            $r6 .= $this->col($i, 'GR|GP|GPV');
             $n++;
         }
-        // Extra cols
+
         $r1 .= $this->xcol(0, 'TOTAL') . $this->xcol(1, '') . $this->xcol(2, '') . '|';
         $r2 .= $this->xcol(0, 'MARKS') . $this->xcol(1, 'TOTCR/') . $this->xcol(2, '') . '|';
         $r3 .= $this->xcol(0, (string)$maxMark) . $this->xcol(1, 'GP') . $this->xcol(2, 'RESULT') . '|';
         $r4 .= $this->xcol(0, (string)$minMark) . $this->xcol(1, 'SGPA(10)') . $this->xcol(2, '') . '|';
         $r5 .= $this->xcol(0, '') . $this->xcol(1, '') . $this->xcol(2, '') . '|';
+        $r6 .= $this->xcol(0, '') . $this->xcol(1, '') . $this->xcol(2, '') . '|';
 
-        $t .= " $r1\n $r2\n $r3\n $r4\n $r5\n";
+        $t .= " $r1\n $r2\n $r3\n $r4\n $r5\n $r6\n";
         $t .= "$sep\n";
         return $t;
     }
@@ -258,10 +301,14 @@ class TRGeneratorController extends Controller
     // =========================================================================
     // STUDENT BLOCK
     // =========================================================================
-    private function buildStudentBlock($rn, $ln, $subjects, array $marks, ?array $enroll, ?array $info): string
-    {
+    private function buildStudentBlock(
+        $rn, $ln, $subjects, array $marks,
+        ?array $enroll, ?array $info,
+        ResultPolicy $policy, string $abPolicy,
+        array $enrolledCodes = [],
+        array $marksCodes    = []
+    ): string {
         $name    = strtoupper($info['name']   ?? '');
-        $college = $info['college_code']       ?? '';
         $centre  = $info['centre_code']        ?? '';
         $mother  = strtoupper($enroll['mother_name']   ?? '');
         $enrolNo = $enroll['enrollment_no'] ?? '';
@@ -270,147 +317,119 @@ class TRGeneratorController extends Controller
         $medium  = $enroll['medium']        ?? '';
         $cat     = $enroll['category']      ?? '';
 
-        // Line 1: student header
         $line1 = sprintf(
             "  %-9s %-4s%-24s  %-41s %-18s %-4s %-3s  %-3s  %-4s %-9s %-4s %-16s",
             $rn, $ln, $enrolNo, $name, $mother, $centre, $cat, $gender, $medium, '', '', $abcid
         );
 
-        // Compute per-subject calculations
-        $subCalc = [];
-        $totalMarks = 0;
-        $totalGPV   = 0;
-        $totalCredit = 0;
-        $failSubjects = [];
-        $xmfSubjects  = [];
+        // Resolve per-student subject list (elective group → single chosen subject)
+        $studentSubjects = $this->electiveResolver->resolve($subjects, $enrolledCodes, $marksCodes);
+
+        // ── Per-subject calculations (using resolved list only) ───────────────
+        $subCalc          = [];
+        $totalGPV         = 0;
+        $earnedCredit     = 0;
+        $anyStudentAbsent = false;
+        $anyGrace         = false;
+        $failSubjects     = [];
+        $passSubjectNos   = [];
 
         $i = 1;
-        foreach ($subjects as $sub) {
-            $sc       = $sub->subject_code;
-            $tuRaw    = $marks[$sc]['tu'] ?? null;
-            $tiRaw    = $marks[$sc]['ti'] ?? null;
-            $isPR     = ($sub->subject_type === 'PR');
-            $maxMarks = $this->subjectMax($sub);
-            $minMarks = $sub->min_marks ?: 20;
-            $credit   = $sub->credit ?: 2;
+        foreach ($studentSubjects as $sub) {
+            $sc    = $sub->subject_code;
+            $tuRaw = isset($marks[$sc]) ? (int)$marks[$sc]['tu'] : null;
+            $tiRaw = isset($marks[$sc]) ? (int)$marks[$sc]['ti'] : null;
 
-            // -1 is the AB (absent) sentinel stored by CsvUploadController
-            $tuAbsent = ($tuRaw !== null && (int)$tuRaw < 0);
-            $tiAbsent = ($tiRaw !== null && (int)$tiRaw < 0);
-            $anyAbsent = $tuAbsent || $tiAbsent;
+            $c = $this->calc->calculate($sub, $tuRaw, $tiRaw, $i);
+            $subCalc[$sc] = $c;
 
-            if ($tuRaw === null && $tiRaw === null) {
-                // No marks row in DB at all
-                $subCalc[$sc] = [
-                    'tuRaw' => null, 'tiRaw' => null,
-                    'tu' => null, 'ti' => null, 'total' => 0,
-                    'grade' => 'F', 'gp' => 0, 'gpv' => 0, 'fail' => true,
-                    'tuAbsent' => false, 'tiAbsent' => false, 'anyAbsent' => true,
-                    'isPR' => $isPR, 'credit' => $credit,
-                    'maxMarks' => $maxMarks, 'subNo' => $i,
-                ];
-                $failSubjects[] = $i;
+            if ($c['anyAbsent'])    $anyStudentAbsent = true;
+            if ($c['graceApplied']) $anyGrace         = true;
+
+            $isElective = $c['isElective'] ?? false;
+
+            if ($c['fail']) {
+                if (!$isElective) $failSubjects[] = $i;
             } else {
-                $tuVal = max(0, (int)($tuRaw ?? 0));
-                $tiVal = max(0, (int)($tiRaw ?? 0));
-                $total = $tuVal + $tiVal;
-                $pct   = $maxMarks > 0 ? ($total / $maxMarks) * 100 : 0;
-                [$grade, $gp] = $this->gradeFor($pct);
-                $gpv  = $gp * $credit;
-                $fail = ($total < $minMarks);
-                if ($fail) $failSubjects[] = $i;
-
-                $subCalc[$sc] = [
-                    'tuRaw' => $tuRaw, 'tiRaw' => $tiRaw,
-                    'tu' => $tuVal, 'ti' => $tiVal, 'total' => $total,
-                    'grade' => $grade, 'gp' => $gp, 'gpv' => $gpv, 'fail' => $fail,
-                    'tuAbsent' => $tuAbsent, 'tiAbsent' => $tiAbsent, 'anyAbsent' => $anyAbsent,
-                    'isPR' => $isPR, 'credit' => $credit, 'maxMarks' => $maxMarks,
-                    'subNo' => $i,
-                ];
-                if (!$fail) {
-                    $totalMarks  += $total;
-                    $totalGPV    += $gpv;
-                    $totalCredit += $credit;
-                }
+                $passSubjectNos[] = $i;
+                $totalGPV += $c['gpv'];
+                if (!$isElective) $earnedCredit += $c['credit'];
             }
             $i++;
         }
 
-        $pass        = empty($failSubjects);
-        $totalCrAll  = (int) $subjects->sum('credit');
-        $sgpa        = ($pass && $totalCrAll > 0) ? round($totalGPV / $totalCrAll, 2) : null;
+        $overallPass = empty($failSubjects);
+        $totalCrAll  = (int) $studentSubjects->sum('credit');
+        $sgpa        = ($overallPass && $totalCrAll > 0)
+                     ? round($totalGPV / $totalCrAll, (int)config('university.sgpa_decimal_places', 2))
+                     : null;
+        $resultLabel = $this->calc->overallResultLabel($overallPass, $anyStudentAbsent, $abPolicy, $anyGrace);
 
-        // Row 2: blank
-        $line2 = '';
-
-        // Row 3: abbreviation row — summary col 1 shows total credits when pass
+        // ── DISPLAY ORDER: External | Internal | Total | Grade | GP | GPV ────
+        // Row A: subject abbreviations
         $abbLine = '';
-        foreach ($subjects as $i => $sub) {
-            $abbLine .= $this->col($i, $sub->abbreviation ?: $this->autoAbbr($sub->subject_name));
+        foreach ($studentSubjects->values() as $idx => $sub) {
+            $abbLine .= $this->col($idx, $sub->abbreviation ?: $this->autoAbbr($sub->subject_name));
         }
-        $abbLine .= $this->xcol(0, '') . $this->xcol(1, $pass ? (string)$totalCrAll : '') . $this->xcol(2, '') . '|';
+        $crDisplay = $overallPass
+                   ? (string)$totalCrAll
+                   : ($earnedCredit > 0 ? "{$earnedCredit}/{$totalCrAll}" : "0/{$totalCrAll}");
+        $abbLine .= $this->xcol(0, '') . $this->xcol(1, $crDisplay) . $this->xcol(2, '') . '|';
 
-        // Row 4: TU | TI marks (use AB when raw value < 0)
-        $marksLine = '';
-        foreach ($subjects as $i => $sub) {
-            $sc   = $sub->subject_code;
-            $calc = $subCalc[$sc];
-            if ($calc['tu'] === null && $calc['ti'] === null) {
-                $val = 'AB | AB';
-            } else {
-                $tuStr = $calc['tuAbsent'] ? 'AB' : str_pad((string)($calc['tu'] ?? 0), 2, ' ', STR_PAD_LEFT);
-                $tiStr = $calc['tiAbsent'] ? 'AB' : str_pad((string)($calc['ti'] ?? 0), 2, ' ', STR_PAD_LEFT);
-                $val   = "$tuStr | $tiStr";
-            }
-            $marksLine .= $this->col($i, $val);
+        // Row B: External | Internal marks
+        $extIntLine = '';
+        foreach ($studentSubjects->values() as $idx => $sub) {
+            $sc = $sub->subject_code;
+            $c  = $subCalc[$sc];
+            $extDisp = ($c['externalAbsent'] || $c['externalMarks'] === null) ? 'AB' : str_pad((string)$c['externalMarks'], 2);
+            $intDisp = ($c['internalAbsent'] || $c['internalMarks'] === null) ? 'AB' : str_pad((string)$c['internalMarks'], 2);
+            $extIntLine .= $this->col($idx, "{$extDisp} | {$intDisp}");
         }
-        $marksLine .= $this->xcol(0, '') . $this->xcol(1, $pass ? (string)$totalGPV : '') . $this->xcol(2, '') . '|';
+        $extIntLine .= $this->xcol(0, '') . $this->xcol(1, $totalGPV > 0 ? (string)$totalGPV : '') . $this->xcol(2, '') . '|';
 
-        // Row 5: totals per subject (# suffix = fail)
+        // Row C: Subject Totals  (AB# / NN# / NN* / NN)
         $totLine = '';
-        foreach ($subjects as $i => $sub) {
-            $sc   = $sub->subject_code;
-            $calc = $subCalc[$sc];
-            if ($calc['tu'] === null && $calc['ti'] === null) {
-                $val = '0#';
-            } elseif ($calc['fail']) {
-                $val = $calc['total'] . '#';
+        foreach ($studentSubjects->values() as $idx => $sub) {
+            $sc = $sub->subject_code;
+            $c  = $subCalc[$sc];
+            if ($c['anyAbsent'] && $c['externalMarks'] === null && $c['internalMarks'] === null) {
+                $val = 'AB#';
+            } elseif ($c['fail']) {
+                $val = $c['total'] . '#';
+            } elseif ($c['graceApplied']) {
+                $val = $c['total'] . '*';
             } else {
-                $val = (string)$calc['total'];
+                $val = (string)$c['total'];
             }
-            $totLine .= $this->col($i, $val);
+            $totLine .= $this->col($idx, $val);
         }
         $grandTotal = array_sum(array_column($subCalc, 'total'));
-        $totLine .= $this->xcol(0, $pass ? (string)$grandTotal : '')
-                  . $this->xcol(1, $pass && $sgpa !== null ? number_format($sgpa, 2) : '')
-                  . $this->xcol(2, $pass ? 'PASS' : 'FAIL') . '|';
+        $totLine .= $this->xcol(0, $overallPass ? (string)$grandTotal : '')
+                  . $this->xcol(1, $overallPass && $sgpa !== null ? number_format($sgpa, (int)config('university.sgpa_decimal_places', 2)) : '')
+                  . $this->xcol(2, $resultLabel) . '|';
 
-        // Row 6: grades — summary cols all blank (SGPA is in totLine)
+        // Row D: Grade | GP | GPV
         $gradeLine = '';
-        foreach ($subjects as $i => $sub) {
-            $sc   = $sub->subject_code;
-            $calc = $subCalc[$sc];
-            $val  = "{$calc['grade']}|{$calc['gp']}|{$calc['gpv']}";
-            $gradeLine .= $this->col($i, $val);
+        foreach ($studentSubjects->values() as $idx => $sub) {
+            $sc  = $sub->subject_code;
+            $val = $policy->subjectGradeDisplay($subCalc[$sc], $overallPass);
+            $gradeLine .= $this->col($idx, $val);
         }
         $gradeLine .= $this->xcol(0, '') . $this->xcol(1, '') . $this->xcol(2, '') . '|';
 
-        // Row 7: empty with pipes
+        // Row E: empty spacer
         $emptyLine = '';
-        foreach ($subjects as $i => $sub) {
-            $emptyLine .= $this->col($i, '');
+        foreach ($studentSubjects->values() as $idx => $sub) {
+            $emptyLine .= $this->col($idx, '');
         }
         $emptyLine .= $this->xcol(0, '') . $this->xcol(1, '') . $this->xcol(2, '') . '|';
 
-        // Row 8: exemption
-        $exemptText = empty($failSubjects)
-            ? 'EXEMPTION : NIL. EXEMPTION'
-            : 'EXEMPTION : ' . implode(', ', $failSubjects);
+        // Row F: Exemption
+        $exemptText = $policy->exemptionText($failSubjects, $passSubjectNos);
 
         $sep = ' ' . str_repeat('-', self::SEP);
 
-        return " $line1\n\n $abbLine\n $marksLine\n $totLine\n $gradeLine\n $emptyLine\n"
+        return " $line1\n\n $abbLine\n $extIntLine\n $totLine\n $gradeLine\n $emptyLine\n"
              . str_repeat(' ', 106) . $exemptText . "\n"
              . "$sep\n";
     }
@@ -428,8 +447,7 @@ class TRGeneratorController extends Controller
             $leg[] = "$n ($abbr) $name";
             $n++;
         }
-        // Wrap legend into lines of ~120 chars
-        $t   = "\n\n\n";
+        $t    = "\n\n\n";
         $line = '   ';
         foreach ($leg as $entry) {
             if (strlen($line) + strlen($entry) + 3 > 120) {
@@ -439,8 +457,15 @@ class TRGeneratorController extends Controller
             $line .= $entry . ' , ';
         }
         $t .= rtrim($line, ' , ') . "\n\n";
-        $t .= "   XMF-FULL EXEMPTION, XMT-EXEMPTED IN UNIV. ASSESSMENT, XMS-EXEMPTED IN COLLEGE ASSESMENT, PXM-PREVIOUS EXEMPTION, AB=ABSENT, #=FAIL, GR-GRADE\n";
-        $t .= "  CR-CREDIT, GP-GRADE POINT, GPV-GRADE POINT VALUE (CREDIT X GRADE POINT), SCR-SUM OF CREDITS, SGPV-SUM OF CREDITS X GRADE POINTS, SGPA-SEM GRADE POINT\n";
+
+        // Symbols legend — from config so it stays in sync
+        $symbols = config('university.symbols', []);
+        $legendParts = [];
+        foreach ($symbols as $sym => $meaning) {
+            $legendParts[] = "{$sym}={$meaning}";
+        }
+        $t .= '   ' . implode(', ', $legendParts) . "\n";
+        $t .= "   CR-CREDIT, GP-GRADE POINT, GPV-GRADE POINT VALUE (CREDIT X GRADE POINT), SGPA-SEM GRADE POINT AVERAGE\n";
         $t .= '  ' . str_repeat('-', self::SEP - 1) . "\n\n";
         return $t;
     }
@@ -451,17 +476,24 @@ class TRGeneratorController extends Controller
     private function buildGradeTable(): string
     {
         $t  = "   CRITERIA FOR AWARD OF GRADES :\n";
-        $t .= "   |-------|-------------------|----------------------|------------------|\n";
-        $t .= "   | GRADE |  GRADE POINT      |     MARKS RANGE      | PERFORMANCE      |\n";
-        $t .= "   |-------|-------------------|----------------------|------------------|\n";
-        $t .= "   |   O   |       10          |       100 - 90       | OUTSTANDING      |\n";
-        $t .= "   |  A+   |       09          |       89 - 80        | EXCELLENT        |\n";
-        $t .= "   |   A   |       08          |       79 - 70        | VERY GOOD        |\n";
-        $t .= "   |  B+   |       07          |       69 - 60        | GOOD             |\n";
-        $t .= "   |   B   |       06          |       59 - 55        | FAIR             |\n";
-        $t .= "   |   C   |       05          |       54 - 50        | AVERAGE          |\n";
-        $t .= "   |   P   |       04          |       49 - 40        | PASS             |\n";
-        $t .= "   |   F   |       00          |       BELOW 40       | FAIL             |\n";
+        $t .= "   |-------|-------------------|----------------------|------------------|" . "\n";
+        $t .= "   | GRADE |  GRADE POINT      |     MARKS RANGE      | PERFORMANCE      |" . "\n";
+        $t .= "   |-------|-------------------|----------------------|------------------|" . "\n";
+
+        $gradeTable = config('university.grades', []);
+        $performance = [
+            'O' => 'OUTSTANDING', 'A+' => 'EXCELLENT', 'A' => 'VERY GOOD',
+            'B+' => 'GOOD', 'B' => 'FAIR', 'C' => 'AVERAGE', 'P' => 'PASS', 'F' => 'FAIL',
+        ];
+
+        foreach ($gradeTable as [$min, $max, $grade, $gp]) {
+            $range = ($grade === 'F') ? '  BELOW ' . ($min + 1) . str_repeat(' ', 7) : str_pad("{$max} - {$min}", 20);
+            $perf  = str_pad($performance[$grade] ?? '', 16);
+            $grStr = str_pad($grade, 5);
+            $gpStr = str_pad((string)$gp, 17);
+            $t .= "   | {$grStr} | {$gpStr} | {$range} | {$perf} |\n";
+        }
+
         $t .= "   |  AB   |       00          |        ABSENT        | ABSENT           |\n";
         $t .= "   |------|--------------------|----------------------|------------------|\n";
         return $t;
@@ -471,26 +503,22 @@ class TRGeneratorController extends Controller
     // COLUMN HELPERS
     // =========================================================================
 
-    // Format a subject column (first=C1 wide, rest=CN wide), centered
     private function col(int $idx, string $text): string
     {
         $w = ($idx === 0) ? self::C1 : self::CN;
         return $this->center($text, $w) . '|';
     }
 
-    // Format one of the 3 trailing extra columns (CX wide), centered
     private function xcol(int $idx, string $text): string
     {
         return $this->center($text, self::CX) . (($idx < 2) ? '|' : '');
     }
 
-    // Center text in given width; extra space goes to right (STR_PAD_BOTH default)
     private function center(string $text, int $width): string
     {
         return str_pad($text, $width, ' ', STR_PAD_BOTH);
     }
 
-    // Center text in total line width (for page header text)
     private function cen(string $text, int $totalWidth): string
     {
         $pad = max(0, ($totalWidth - strlen($text)) / 2);
@@ -498,25 +526,36 @@ class TRGeneratorController extends Controller
     }
 
     // =========================================================================
-    // CALCULATION HELPERS
+    // ELECTIVE COLLAPSE
     // =========================================================================
 
-    private function subjectMax(Subject $sub): int
+    /**
+     * Return a copy of the subject list with elective groups collapsed to one
+     * representative subject per group (the first one encountered).
+     *
+     * The full list is used for the Scheme of Marking body (all alternatives shown).
+     * The collapsed list is used for page headers, footers, and summary totals so
+     * the column count matches the per-student resolved column count.
+     */
+    private function collapseElectiveGroups(\Illuminate\Support\Collection $subjects): \Illuminate\Support\Collection
     {
-        $th = ($sub->max_tu ?? 0) + ($sub->max_ti ?? 0);
-        $pr = ($sub->max_pu ?? 0) + ($sub->max_pi ?? 0);
-        $m  = $th + $pr;
-        return $m > 0 ? $m : 50; // default 50 if not configured
+        $seen = [];
+        return $subjects->filter(function ($sub) use (&$seen) {
+            $group = $sub->elective_group ?? null;
+            if (!($sub->is_elective ?? false) || $group === null) {
+                return true;
+            }
+            if (isset($seen[$group])) {
+                return false;
+            }
+            $seen[$group] = true;
+            return true;
+        })->values();
     }
 
-    private function gradeFor(float $pct): array
-    {
-        foreach (self::$GRADES as [$min, $max, $grade, $gp]) {
-            if ($pct >= $min && $pct <= $max) return [$grade, $gp];
-        }
-        return ['F', 0];
-    }
-
+    // =========================================================================
+    // AUTO-ABBREVIATION
+    // =========================================================================
     private function autoAbbr(?string $name): string
     {
         if (!$name) return 'SUB';

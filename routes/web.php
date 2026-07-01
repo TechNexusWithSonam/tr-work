@@ -16,8 +16,9 @@ Route::post('/upload', [CsvUploadController::class, 'upload'])->name('upload.sto
 Route::get('/results', [ResultController::class, 'index'])->name('results.index');
 
 // Subject configuration
-Route::get('/subjects/config',  [SubjectConfigController::class, 'index'])->name('subjects.config');
-Route::post('/subjects/config', [SubjectConfigController::class, 'bulkUpdate'])->name('subjects.bulk-update');
+Route::get('/subjects/config',   [SubjectConfigController::class, 'index'])->name('subjects.config');
+Route::post('/subjects/config',  [SubjectConfigController::class, 'bulkUpdate'])->name('subjects.bulk-update');
+Route::post('/course/policy',    [SubjectConfigController::class, 'updateCoursePolicy'])->name('course.update-policy');
 
 // TR Generator
 Route::get('/trgen',  [TRGeneratorController::class, 'index'])->name('trgen.index');

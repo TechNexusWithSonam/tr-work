@@ -52,6 +52,18 @@
                 value="{{ old('result_date', date('d/m/Y')) }}" required>
         </div>
 
+        <div class="form-group">
+            <label>Result Policy</label>
+            <select name="result_policy" class="form-control">
+                <option value="default" {{ old('result_policy') === 'default' ? 'selected' : '' }}>
+                    Default — show grade (failed subjects show F|0|0)
+                </option>
+                <option value="xmf" {{ old('result_policy', 'xmf') === 'xmf' ? 'selected' : '' }}>
+                    XMF — passed subjects marked XMF when student overall FAIL; exemption lists passed subjects
+                </option>
+            </select>
+        </div>
+
         <div style="display:flex; gap:12px; margin-top:8px;">
             <button type="submit" class="btn btn-success">Download TR (.txt)</button>
             <a href="{{ route('subjects.config', ['course_code' => request('course_code')]) }}"

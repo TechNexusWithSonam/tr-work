@@ -6,51 +6,95 @@ use App\Models\Course;
 use App\Models\Mark;
 use App\Models\StudentEnrollment;
 use App\Models\Subject;
+use App\ResultPolicies\DefaultResultPolicy;
+use App\ResultPolicies\XmfResultPolicy;
+use App\ResultPolicies\XmtXmsResultPolicy;
+use App\Services\ElectiveResolver;
+use App\Services\ResultValidator;
+use App\Services\SubjectResultCalculator;
 use Illuminate\Http\Request;
 
 class ResultController extends Controller
 {
+    private SubjectResultCalculator $calc;
+    private ResultValidator         $validator;
+    private ElectiveResolver        $electiveResolver;
+
+    public function __construct(
+        SubjectResultCalculator $calc,
+        ResultValidator $validator,
+        ElectiveResolver $electiveResolver
+    ) {
+        $this->calc             = $calc;
+        $this->validator        = $validator;
+        $this->electiveResolver = $electiveResolver;
+    }
+
     public function index(Request $request)
     {
         $courses    = Course::orderBy('course_code')->get();
         $courseCode = $request->input('course_code');
-        $results    = collect();
-        $subjects   = collect();
-        $course     = null;
+        $results        = collect();
+        $subjects       = collect();   // full syllabus (all elective variants)
+        $headerSubjects = collect();   // one subject per elective group (for table header)
+        $course         = null;
         $hasMarks       = false;
         $hasEnrollments = false;
 
         if ($courseCode) {
-            $course = Course::where('course_code', $courseCode)->first();
+            $course   = Course::where('course_code', $courseCode)->first();
+            $abPolicy = $course?->ab_policy ?? 'fail';
 
-            // All subjects for this course (from both marks and enrollments)
-            $subjects = Subject::where('course_code', $courseCode)->orderBy('subject_code')->get();
+            $policyKey = $course?->result_policy ?? 'default';
+            $policy = match($policyKey) {
+                'xmf'    => new XmfResultPolicy(),
+                'xmtxms' => new XmtXmsResultPolicy(),
+                default  => new DefaultResultPolicy(),
+            };
 
-            // --- Marks data ---
-            $marks = Mark::where('course_code', $courseCode)->orderBy('roll_no')->get();
+            // Only configured syllabus subjects (sub_no set).
+            // All elective variants are loaded so ElectiveResolver can pick the
+            // correct one per student; subjects with no sub_no (CSV orphans) are excluded.
+            $subjects = Subject::where('course_code', $courseCode)
+                ->whereNotNull('sub_no')
+                ->orderBy('sub_no')
+                ->orderBy('subject_code')
+                ->get();
+
+            // Collapsed list — one representative per elective group.
+            // Used for the table header so column count matches per-student columns.
+            $seen = [];
+            $headerSubjects = $subjects->filter(function ($sub) use (&$seen) {
+                $group = $sub->elective_group ?? null;
+                if (!($sub->is_elective ?? false) || $group === null) {
+                    return true;
+                }
+                if (isset($seen[$group])) return false;
+                $seen[$group] = true;
+                return true;
+            })->values();
+
+            // ── Marks data ────────────────────────────────────────────────────
+            $marks    = Mark::where('course_code', $courseCode)->orderBy('roll_no')->get();
             $hasMarks = $marks->isNotEmpty();
 
-            // Keyed: roll_no => [subject_code => [ti, tu, mod, total]]
-            // -1 is the sentinel for AB (absent); use max(0,...) for total calculation
             $marksData = [];
             foreach ($marks as $m) {
-                $tiVal = max(0, (int) $m->ti_marks);
-                $tuVal = max(0, (int) $m->tu_marks);
-                $total = $tiVal + $tuVal + ((int) ($m->moderation_marks ?? 0));
-                $marksData[$m->roll_no][$m->subject_code] = [
-                    'ti'    => (int) $m->ti_marks,   // raw (may be -1 for AB)
-                    'tu'    => (int) $m->tu_marks,   // raw (may be -1 for AB)
-                    'mod'   => $m->moderation_marks,
-                    'total' => $total,
+                $rn = $m->roll_no;
+                $marksData[$rn][$m->subject_code] = [
+                    'ti'  => (int)$m->ti_marks,
+                    'tu'  => (int)$m->tu_marks,
+                    'mod' => $m->moderation_marks,
                 ];
             }
 
-            // --- Enrollment data ---
-            $enrollments = StudentEnrollment::where('course_code', $courseCode)->orderBy('roll_no')->get();
+            // ── Enrollment data ───────────────────────────────────────────────
+            $enrollments    = StudentEnrollment::where('course_code', $courseCode)->orderBy('roll_no')->get();
             $hasEnrollments = $enrollments->isNotEmpty();
 
-            // Keyed: roll_no => { profile info, subjects => [subject_code => attendance] }
-            $enrollData = [];
+            $enrollData    = [];
+            $enrolledCodes = [];   // roll_no => [subject_code, ...]
+
             foreach ($enrollments as $e) {
                 $rn = $e->roll_no;
                 if (!isset($enrollData[$rn])) {
@@ -71,9 +115,10 @@ class ResultController extends Controller
                     ];
                 }
                 $enrollData[$rn]['attendances'][$e->subject_code] = $e->attendance;
+                $enrolledCodes[$rn][] = (int)$e->subject_code;
             }
 
-            // --- Merge: build one row per student ---
+            // ── One row per student ───────────────────────────────────────────
             $allRollNos = array_unique(array_merge(
                 array_keys($marksData),
                 array_keys($enrollData)
@@ -81,11 +126,13 @@ class ResultController extends Controller
             sort($allRollNos);
 
             $studentRows = [];
-            foreach ($allRollNos as $rn) {
-                $enroll = $enrollData[$rn] ?? null;
-                $mks    = $marksData[$rn] ?? [];
 
-                // Base info: prefer enrollment profile, fallback to marks
+            foreach ($allRollNos as $rn) {
+                $enroll  = $enrollData[$rn] ?? null;
+                $mks     = $marksData[$rn] ?? [];
+                $encodes = array_map('intval', $enrolledCodes[$rn] ?? []);
+                $mkcodes = array_map('intval', array_keys($mks));
+
                 $baseRow = $enroll ?? [
                     'roll_no'          => $rn,
                     'student_name'     => $marks->firstWhere('roll_no', $rn)?->student_name ?? '',
@@ -99,25 +146,110 @@ class ResultController extends Controller
                     'attendances'      => [],
                 ];
 
-                $grandTotal = 0;
-                $subjectDetails = [];
-                foreach ($subjects as $sub) {
+                // Resolve per-student subject list (elective group → one subject)
+                $studentSubjects = $this->electiveResolver->resolve($subjects, $encodes, $mkcodes);
+
+                $grandTotal       = 0;
+                $sumGPV           = 0;
+                $earnedCredits    = 0;
+                $anyMandatoryFail = false;
+                $anyAbsent        = false;
+                $anyGrace         = false;
+                $failSubjectNos   = [];
+                $passSubjectNos   = [];
+                $subjectDetails   = [];
+
+                $sno = 1;
+                foreach ($studentSubjects as $sub) {
                     $sc   = $sub->subject_code;
                     $mark = $mks[$sc] ?? null;
                     $att  = $baseRow['attendances'][$sc] ?? null;
+
+                    $tuRaw = $mark ? $mark['tu'] : null;
+                    $tiRaw = $mark ? $mark['ti'] : null;
+                    $mod   = $mark ? (int)($mark['mod'] ?? 0) : 0;
+
+                    $c = $this->calc->calculate($sub, $tuRaw, $tiRaw, $sno, $mod);
+
+                    if ($c['anyAbsent'])    $anyAbsent = true;
+                    if ($c['graceApplied']) $anyGrace  = true;
+
+                    $isElective = $c['isElective'] ?? false;
+
+                    if ($c['fail']) {
+                        if (!$isElective) {
+                            $anyMandatoryFail = true;
+                            $failSubjectNos[] = $sno;
+                        }
+                    } else {
+                        $passSubjectNos[] = $sno;
+                        $sumGPV += $c['gpv'];
+                        if (!$isElective) {
+                            $earnedCredits += $c['credit'];
+                        }
+                    }
+
+                    $grandTotal += $c['total'];
+
                     $subjectDetails[$sc] = [
-                        'ti'         => $mark ? $mark['ti']    : null,
-                        'tu'         => $mark ? $mark['tu']    : null,
-                        'mod'        => $mark ? $mark['mod']   : null,
-                        'total'      => $mark ? $mark['total'] : null,
+                        'ti'         => $tiRaw,
+                        'tu'         => $tuRaw,
+                        'mod'        => $mark ? $mark['mod'] : null,
+                        'total'      => $c['total'],
                         'attendance' => $att,
+                        'calc'       => $c,
+                        'gradeDisplay' => '',   // filled after overallPass known
                     ];
-                    $grandTotal += $mark ? $mark['total'] : 0;
+
+                    $sno++;
                 }
 
+                $overallPass = !$anyMandatoryFail;
+
+                // Final grade displays (needs overallPass to be definitive)
+                foreach ($studentSubjects as $sub) {
+                    $sc = $sub->subject_code;
+                    $subjectDetails[$sc]['gradeDisplay'] =
+                        $policy->subjectGradeDisplay($subjectDetails[$sc]['calc'], $overallPass);
+                }
+
+                $totalCrAll = (int)$studentSubjects->sum('credit');
+                $sgpa = (!$anyMandatoryFail && $totalCrAll > 0)
+                    ? round($sumGPV / $totalCrAll, (int)config('university.sgpa_decimal_places', 2))
+                    : 0;
+
+                $resultLabel = $this->calc->overallResultLabel(
+                    $overallPass, $anyAbsent, $abPolicy, $anyGrace
+                );
+
+                $exemptionNos  = $policy->exemptionNos($failSubjectNos, $passSubjectNos);
+                $exemptionText = $policy->exemptionText($failSubjectNos, $passSubjectNos);
+
+                $subCalcOnly = array_map(fn($s) => $s['calc'], $subjectDetails);
+                $validationErrors = $this->validator->validate(
+                    $subCalcOnly, $totalCrAll, $sgpa, $sumGPV,
+                    $earnedCredits, $grandTotal, $overallPass,
+                    $exemptionNos, $passSubjectNos, $failSubjectNos,
+                    (string)$rn
+                );
+
                 $studentRows[] = array_merge($baseRow, [
-                    'subjects'    => $subjectDetails,
-                    'grand_total' => $grandTotal,
+                    'subjects'          => $subjectDetails,
+                    'student_subjects'  => $studentSubjects,  // resolved list for this student
+                    'grand_total'       => $grandTotal,
+                    'sum_gpv'           => $sumGPV,
+                    'earned_credits'    => $earnedCredits,
+                    'total_credits'     => $totalCrAll,
+                    'sgpa'              => $sgpa,
+                    'result_label'      => $resultLabel,
+                    'any_fail'          => $anyMandatoryFail,
+                    'any_absent'        => $anyAbsent,
+                    'any_grace'         => $anyGrace,
+                    'fail_subject_nos'  => $failSubjectNos,
+                    'pass_subject_nos'  => $passSubjectNos,
+                    'exemption_nos'     => $exemptionNos,
+                    'exemption_text'    => $exemptionText,
+                    'validation_errors' => $validationErrors,
                 ]);
             }
 
@@ -125,7 +257,7 @@ class ResultController extends Controller
         }
 
         return view('results.index', compact(
-            'courses', 'courseCode', 'course', 'subjects',
+            'courses', 'courseCode', 'course', 'subjects', 'headerSubjects',
             'results', 'hasMarks', 'hasEnrollments'
         ));
     }

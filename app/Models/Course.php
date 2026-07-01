@@ -9,5 +9,5 @@ class Course extends Model
 {
     use HasFactory;
 
-    protected $fillable = ['course_code', 'course_name'];
+    protected $fillable = ['course_code', 'course_name', 'result_policy', 'ab_policy'];
 }
